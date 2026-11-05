@@ -16,10 +16,24 @@ import tilelang.testing
 from example_embedding_grad_reduce import (
     UB_PLAN,
     _pipeline_config,
+    aiv_count,
     embedding_grad_reduce,
     embedding_grad_reduce_kernel,
     ref_program,
 )
+
+
+def _core_boundaries():
+    """Token counts around this device's chunk boundary (``ceil(n / n_aiv)``).
+
+    Falls back to a neutral value when no NPU is present, so collection works
+    on a machine that only runs the host-side cases.
+    """
+    try:
+        n_aiv = aiv_count()
+    except Exception:  # no torch_npu / no device: keep collection working
+        n_aiv = 56
+    return sorted({1, 2, 3, 7, 8, 9, 15, 16, 17, n_aiv - 2, n_aiv - 1, n_aiv, n_aiv + 1, 2 * n_aiv - 1, 2 * n_aiv + 1, 999})
 
 
 def _rand_ids(num_tokens, vocab, seed=0):
@@ -169,7 +183,7 @@ def test_c9_out_is_written_not_accumulated():
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("num_tokens", [1, 7, 8, 9, 55, 56, 57, 1000])
 def test_c10_chunk_tails(num_tokens):
-    """Chunks are ceil(n/56) tokens; the clamped tail must add nothing.
+    """Chunks are ceil(n/n_aiv) tokens; the clamped tail must add nothing.
 
     A tail that re-added the last token would show up as an O(1) row error,
     far above the duplicate-accumulation tolerance used here.
@@ -199,8 +213,9 @@ def test_c11_no_hits_and_empty():
 def test_c12_dynamic_token_count_reuses_binary():
     """The token count is dynamic: one kernel object serves every hit count."""
     vocab, H = 16, 64
-    k1 = embedding_grad_reduce_kernel(vocab, H, "bfloat16", "float32", False, "int32")
-    k2 = embedding_grad_reduce_kernel(vocab, H, "bfloat16", "float32", False, "int32")
+    # Same arguments as the wrapper, so both hit one cache entry.
+    k1 = embedding_grad_reduce_kernel(vocab, H, "bfloat16", "float32", False, "int32", aiv_count())
+    k2 = embedding_grad_reduce_kernel(vocab, H, "bfloat16", "float32", False, "int32", aiv_count())
     assert k1 is k2
     for nt in (10, 300):
         ids = _rand_ids(nt, vocab, seed=22)
@@ -331,11 +346,11 @@ def test_c18_hidden_sweep(H):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 7, 8, 9, 15, 16, 17, 54, 55, 56, 57, 111, 112, 113, 999])
+@pytest.mark.parametrize("num_tokens", _core_boundaries())
 def test_c19_token_sweep(num_tokens):
-    """Token counts around the 56-core chunk boundary and far beyond it.
+    """Token counts around this device's chunk boundary and far beyond it.
 
-    chunk = ceil(n / 56), so these sizes exercise one partial chunk, exactly
+    chunk = ceil(n / n_aiv), so these sizes exercise one partial chunk, exactly
     one chunk, one full plus a tail, and multi-wave grids with a clamped tail.
     """
     vocab, H = 1024, 64
@@ -533,8 +548,46 @@ def test_c29_fold_across_drains():
     from its own drain, and a row first stored by an earlier drain falls back to
     the atomic add."""
     vocab, H = 131072, 64
-    nt = 3 * 56 * 1024  # ~3 drains per core at 56 AIVs, well past DRAIN_CAP
+    # ~3 drains per core at this device's AIV count, well past DRAIN_CAP.
+    nt = 3 * aiv_count() * 1024
     ids = _rand_ids(nt, vocab, seed=64)
     go = _rand_grad(nt, H, seed=65)
     got = embedding_grad_reduce(go, ids, vocab)
     _assert_rows(got, _expect(go, ids, vocab), tol=1e-5)
+
+
+@tilelang.testing.requires_ascend
+def test_c30_aiv_count_is_queried():
+    """The block count comes from the driver, not from a model constant."""
+    prop = torch.npu.get_device_properties(0)
+    assert aiv_count() == int(prop.vector_core_num) > 0
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("n_aiv", [1, 8, 32, 128])
+def test_c31_any_block_count_is_correct(n_aiv):
+    """Row ownership is per *block index*, so any grid is correct.
+
+    The grid is logical blocks: on this device a count above the AIV total runs
+    in waves and one below leaves cores idle, but every block index runs exactly
+    once. Both write strategies are covered because ``n_aiv`` drives ``R``,
+    ``words`` and the token slice (``words`` also picks the id chunk and the row
+    pipeline depth, so a small count exercises the degraded UB plan).
+    """
+    vocab, H = 96, 128
+    ids = _rand_ids(256, vocab, seed=66)
+    go = _rand_grad(256, H, seed=67)
+    out = torch.zeros(vocab, H, dtype=torch.float32, device="npu")
+    kernel = embedding_grad_reduce_kernel(vocab, H, "bfloat16", "float32", False, "int32", n_aiv)
+    kernel(ids, go, out, 0, vocab, -1)
+    _assert_rows(out, _expect(go, ids, vocab), tol=1e-6)
+
+    # Token partition (shard hit ratio below the 1/4 crossover): the ids are
+    # scattered over eight times the shard, so most are dropped and every store
+    # is an atomic add.
+    span, start, end = 8 * vocab, 0, vocab
+    ids = _rand_ids(256, span, seed=68)
+    expect = _expect(go, ids, vocab, start=start, end=end)
+    out = torch.zeros(vocab, H, dtype=torch.float32, device="npu")
+    kernel(ids, go, out, start, end, -1)
+    _assert_rows(out, expect, tol=1e-6)

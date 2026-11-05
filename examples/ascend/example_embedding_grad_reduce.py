@@ -32,7 +32,9 @@ tail.
 
 The token count, the hit count and ``grad_output``'s row count are all dynamic,
 so one compiled binary serves every training step; only ``num_rows``/``H``/
-dtypes/``scale_grad_by_freq`` participate in specialization.
+dtypes/``scale_grad_by_freq`` and the device's AIV count participate in
+specialization. The AIV count is queried from the driver (``aiv_count``), never
+hard-coded, because 950 parts differ in core count and it sets every partition.
 
 One discipline carried over from ``embedding_lookup`` (see its design doc):
 MTE movement stays unconditional and conditional work stays on the V pipe.
@@ -60,8 +62,14 @@ import tilelang.ascend.language as T
 from tilelang.ascend.language import simd as S
 from tilelang.profiler import do_bench
 
-# Measured AIV count on Ascend 950DT.
-NUM_AIV = 56
+# The block count is a device property, never a constant: 950 parts ship with
+# different AI Vector core counts (950DT reports 56), and it sets the row ranges,
+# the grid extent and the token slices.
+def aiv_count(device: int = 0) -> int:
+    """AI Vector core count of ``device``."""
+    return int(torch.npu.get_device_properties(device).vector_core_num)
+
+
 # UB envelope used for the row pipeline; the hardware limit is ~216 KiB with a
 # VF region, and the scheduler needs headroom for flags/reservations.
 UB_PLAN = 208 * 1024
@@ -209,19 +217,27 @@ def embedding_grad_reduce_kernel(
     acc_dtype="float32",
     scale_grad_by_freq=False,
     id_dtype="int32",
+    n_aiv=None,
 ):
     """Build and JIT-cache the scatter-add kernel.
 
-    Compile-time: ``num_rows``/``H``/the dtypes/``scale_grad_by_freq``. Runtime
-    (dynamic): the token count ``n`` and ``grad_output``'s row count, so one
-    compiled binary serves every step and every shard hit count.
+    Compile-time: ``num_rows``/``H``/the dtypes/``scale_grad_by_freq``/``n_aiv``.
+    Runtime (dynamic): the token count ``n`` and ``grad_output``'s row count, so
+    one compiled binary serves every step and every shard hit count.
+
+    ``n_aiv`` is the device's AI Vector core count, queried from the driver at
+    launch (``aiv_count``) rather than fixed to a model: it sets the grid extent
+    and both partitions, and it is a specialization, so each distinct count gets
+    its own binary. The grid is a *logical* block count -- a device with fewer
+    cores runs it in waves and a device with more leaves cores idle, but every
+    block index runs exactly once, which is what row ownership relies on.
 
     One kernel, two write strategies, chosen once per launch from a sample of
     the first id block (same value on every core, so the strategies can never
     mix):
 
     * **row partition** (shard hit ratio >= 1/4, i.e. the full-table call). The
-      table is split into ``NUM_AIV`` row ranges; core ``c`` owns rows
+      table is split into ``n_aiv`` row ranges; core ``c`` owns rows
       ``[c*R, (c+1)*R)``, so a row has exactly one writer core: its first token
       is a plain store, one repeat is folded into that store, and any further
       repeat atomic-adds. The ids are streamed in ``ID_CHUNK`` blocks (compacted
@@ -244,12 +260,14 @@ def embedding_grad_reduce_kernel(
     Duplicate ids accumulate; the order across cores and tokens is not fixed
     (see the module docstring).
     """
-    assert num_rows > 0 and H > 0
+    if n_aiv is None:
+        n_aiv = aiv_count()
+    assert num_rows > 0 and H > 0 and n_aiv > 0
     assert id_dtype in ("int32", "int64")
     esize_src = 2 if in_dtype in ("bfloat16", "float16") else 4
     esize_acc = 2 if acc_dtype in ("bfloat16", "float16") else 4
     vf_threads = _vf_threads(H)
-    R = (num_rows + NUM_AIV - 1) // NUM_AIV
+    R = (num_rows + n_aiv - 1) // n_aiv
     words = (R + 31) // 32
     id_chunk = _id_chunk(id_dtype, H, esize_src, esize_acc, words)
     list_cap = id_chunk + DRAIN_CAP
@@ -270,7 +288,7 @@ def embedding_grad_reduce_kernel(
             vocab_end: T.int32,
             padding_idx: T.int32,
         ):
-            with T.Kernel(NUM_AIV) as core:
+            with T.Kernel(n_aiv) as core:
                 id_src = T.alloc_shared((id_chunk,), id_dtype)
                 id_blk = T.alloc_shared((id_chunk,), "int32")
                 tok_list = T.alloc_shared((list_cap,), "uint32")
@@ -349,7 +367,7 @@ def embedding_grad_reduce_kernel(
                 high = T.if_then_else(4 * smp_ub[0] >= T.min(SCAN_BLK, n), 1, 0)
                 # The token partition buffers every hit of one core, so it needs
                 # the slice to fit the list.
-                too_big = T.if_then_else(list_cap < T.ceildiv(n, NUM_AIV), 1, 0)
+                too_big = T.if_then_else(list_cap < T.ceildiv(n, n_aiv), 1, 0)
                 row_mode = T.if_then_else(T.max(high, too_big) != 0, 1, 0)
 
                 # ---- row partition: one writer per row, plain store then adds ----
@@ -454,7 +472,7 @@ def embedding_grad_reduce_kernel(
                 # ---- token partition: scan only this core's slice, all-atomic ----
                 if row_mode == 0:
                     pos = T.alloc_var("int32", init=0)
-                    chunk = T.ceildiv(n, NUM_AIV)
+                    chunk = T.ceildiv(n, n_aiv)
                     tbase = core * chunk
                     for b in T.serial(T.ceildiv(chunk, SCAN_BLK)):
                         if cast_ids:
@@ -494,7 +512,7 @@ def embedding_grad_reduce_kernel(
             vocab_end: T.int32,
             padding_idx: T.int32,
         ):
-            with T.Kernel(NUM_AIV) as core:
+            with T.Kernel(n_aiv) as core:
                 id_src = T.alloc_shared((id_chunk,), id_dtype)
                 id_blk = T.alloc_shared((id_chunk,), "int32")
                 tok_list = T.alloc_shared((list_cap,), "uint32")
@@ -573,7 +591,7 @@ def embedding_grad_reduce_kernel(
                 high = T.if_then_else(4 * smp_ub[0] >= T.min(SCAN_BLK, n), 1, 0)
                 # The token partition buffers every hit of one core, so it needs
                 # the slice to fit the list.
-                too_big = T.if_then_else(list_cap < T.ceildiv(n, NUM_AIV), 1, 0)
+                too_big = T.if_then_else(list_cap < T.ceildiv(n, n_aiv), 1, 0)
                 row_mode = T.if_then_else(T.max(high, too_big) != 0, 1, 0)
 
                 # ---- row partition: one writer per row, plain store then adds ----
@@ -680,7 +698,7 @@ def embedding_grad_reduce_kernel(
                 # ---- token partition: scan only this core's slice, all-atomic ----
                 if row_mode == 0:
                     pos = T.alloc_var("int32", init=0)
-                    chunk = T.ceildiv(n, NUM_AIV)
+                    chunk = T.ceildiv(n, n_aiv)
                     tbase = core * chunk
                     for b in T.serial(T.ceildiv(chunk, SCAN_BLK)):
                         if cast_ids:
@@ -802,13 +820,14 @@ def embedding_grad_reduce(
     if n == 0:  # nothing to scatter
         return out
 
+    n_aiv = aiv_count()
     if scale_grad_by_freq:
         scales = _inv_counts(idx, vocab_start_index, vocab_end_index, padding_idx, num_weights)
-        embedding_grad_reduce_kernel(num_weights, H, in_dtype, "float32", True, id_dtype)(
+        embedding_grad_reduce_kernel(num_weights, H, in_dtype, "float32", True, id_dtype, n_aiv)(
             idx, scales, go, out, vocab_start_index, vocab_end_index, padding_idx
         )
     else:
-        embedding_grad_reduce_kernel(num_weights, H, in_dtype, "float32", False, id_dtype)(
+        embedding_grad_reduce_kernel(num_weights, H, in_dtype, "float32", False, id_dtype, n_aiv)(
             idx, go, out, vocab_start_index, vocab_end_index, padding_idx
         )
     return out
