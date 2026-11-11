@@ -24,7 +24,8 @@ race on the same row):
   pipeline stay 3-4 buffers deep.
 * **token partition** (low hit ratio: one rank of a vocab-parallel job). Each
   core scans only its own token slice, so the scan cost follows the hits
-  instead of ``n``; every store is an atomic add.
+  instead of ``n``, and compacts it in SIMD the same way; every store is an
+  atomic add.
 
 Either way the pipeline runs exactly as many iterations as the core has
 compacted tokens, so no DMA and no atomic store is predicated on a runtime
@@ -75,9 +76,10 @@ def aiv_count(device: int = 0) -> int:
 UB_PLAN = 208 * 1024
 # Candidate ids per id DMA, largest first. The row partition re-reads every id on
 # every core, so each round trip exposes its full latency on the scalar pipe
-# before the SIMD scan can start. msopprof PipeTimeline (950DT, n=32768) puts the
-# prelude before the first row store at 106 us, ~14 us of it id MTE2 across 32
-# round trips; the chunks below cut those trips by 1.5-3x. The chunk cannot grow
+# before the SIMD scan can start. Measured on 950DT (n=32768): the prelude before
+# the first row store is 45 us, ~10 us of it id MTE2 across 22 round trips; the
+# per-id cost of the scan itself is now a single prefix-count instruction, so
+# fewer, wider round trips are what is left to win. The chunk cannot grow
 # freely: one chunk can add up to ID_CHUNK hits before the drain runs, so
 # tok_list/row_list/fold_tok all scale with it, and a wide fp32 row pipeline
 # needs that UB for its own buffers -- _id_chunk walks this list down until the
@@ -342,7 +344,6 @@ def embedding_grad_reduce_kernel(
                     full = S.pset(32, 'PAT_ALL')
                     zero = S.vdup(0, T.int32, full)
                     one = S.vdup(1, T.int32, full)
-                    idx = S.vci(T.int32(0), "int32")
                     lane_last = S.vdup(LANES - 1, T.int32, full)
                     base = S.alloc_var(T.int32)
                     base = zero
@@ -357,11 +358,8 @@ def embedding_grad_reduce_kernel(
                         m = S.pand(m, S.vcmp(v, S.vdup(padding_idx, T.int32, full), full, 'ne'), full)
                         m = S.pand(m, S.vcmps(tok, n, full, 'lt'), full)
                         x = S.vsel(one, zero, m)
-                        for s in (1, 2, 4, 8, 16, 32):
-                            sidx = S.vmaxs(S.vadd(idx, S.vdup(-s, T.int32, full), full), 0, full)
-                            sh = S.vsel(S.vselr(x, sidx), zero, S.vcmps(idx, s, full, 'ge'))
-                            x = S.vadd(x, sh, full)
-                        base = S.vadd(base, S.vselr(x, lane_last), full)
+                        pc = S.vusqz(m, "int32")
+                        base = S.vadd(base, S.vselr(S.vadd(pc, x, full), lane_last), full)
                     S.vsts(smp_ub[0], base, full)
                 T.ascend_pipe_barrier("PIPE_V")
                 high = T.if_then_else(4 * smp_ub[0] >= T.min(SCAN_BLK, n), 1, 0)
@@ -387,8 +385,6 @@ def embedding_grad_reduce_kernel(
                             full = S.pset(32, 'PAT_ALL')
                             zero = S.vdup(0, T.int32, full)
                             one = S.vdup(1, T.int32, full)
-                            neg_one = S.vdup(-1, T.int32, full)
-                            idx = S.vci(T.int32(0), "int32")
                             lane_last = S.vdup(LANES - 1, T.int32, full)
                             base = S.alloc_var(T.int32)
                             base = S.vld(cnt_ub[0])
@@ -399,71 +395,78 @@ def embedding_grad_reduce_kernel(
                                 m = S.pand(m, S.vcmp(v, S.vdup(padding_idx, T.int32, full), full, 'ne'), full)
                                 m = S.pand(m, S.vcmps(tok, n, full, 'lt'), full)
                                 x = S.vsel(one, zero, m)
-                                for s in (1, 2, 4, 8, 16, 32):
-                                    sidx = S.vmaxs(S.vadd(idx, S.vdup(-s, T.int32, full), full), 0, full)
-                                    sh = S.vsel(S.vselr(x, sidx), zero, S.vcmps(idx, s, full, 'ge'))
-                                    x = S.vadd(x, sh, full)
-                                p = S.vadd(S.vadd(x, neg_one, full), base, full)
+                                pc = S.vusqz(m, "int32")
+                                p = S.vadd(pc, base, full)
                                 p = S.vsel(p, zero, m)
                                 S.vscatter(T.reinterpret(tok, "uint32x64"), tok_list[0],
                                            T.reinterpret(p, "uint32x64"), m)
                                 S.vscatter(T.reinterpret(S.vadd(v, S.vdup(-vocab_start, T.int32, full), full),
                                                          "uint32x64"), row_list[0],
                                            T.reinterpret(p, "uint32x64"), m)
-                                base = S.vadd(base, S.vselr(x, lane_last), full)
+                                base = S.vadd(base, S.vselr(S.vadd(pc, x, full), lane_last), full)
                             S.vsts(cnt_ub[0], base, full)
                         T.ascend_pipe_barrier("PIPE_V")
 
                         need = T.if_then_else(DRAIN_CAP <= cnt_ub[0], 1,
                                               T.if_then_else(blk == nblk, 1, 0))
                         if need != 0:
-                            np_ = T.alloc_var("int32", init=0)
-                            na_ = T.alloc_var("int32", init=0)
                             cnt = T.min(cnt_ub[0], list_cap)
-                            for i in T.serial(cnt):
-                                grow = T.cast(row_list[i], "int32")
-                                row = grow - core * R
-                                tgt = T.cast(first_idx_ub[row], "int32")
-                                if tgt < 0:
-                                    first_idx_ub[row] = plain_base + np_
-                                    plain_tok[np_] = T.cast(tok_list[i], "int32")
-                                    plain_row[np_] = grow
-                                    fold_tok[np_] = -1
-                                    np_ += 1
-                                else:
-                                    # One repeat folds into its row's single plain
-                                    # store. A repeat of a row stored by an earlier
-                                    # drain (tgt < plain_base) or a second repeat of
-                                    # this one (fold_tok already taken) needs the
-                                    # atomic add.
-                                    slot = T.max(tgt - plain_base, 0)
-                                    free = fold_tok[slot] < 0
-                                    if (tgt >= plain_base) and free:
-                                        fold_tok[slot] = T.cast(tok_list[i], "int32")
+                            # The scan overshoots the DRAIN_CAP trigger by up to
+                            # one id chunk, so up to list_cap hits can be waiting.
+                            # Slice the backlog: the plain/atom lists hold at most
+                            # DRAIN_CAP entries, and plain_base carries the
+                            # absolute plain index across slices. A compile-time
+                            # slice count keeps the common one-slice drain free;
+                            # the surplus slices are empty.
+                            for sl in T.serial(T.ceildiv(list_cap, DRAIN_CAP)):
+                                np_ = T.alloc_var("int32", init=0)
+                                na_ = T.alloc_var("int32", init=0)
+                                beg = sl * DRAIN_CAP
+                                end = T.min(beg + DRAIN_CAP, cnt)
+                                for i in T.serial(beg, end):
+                                    grow = T.cast(row_list[i], "int32")
+                                    row = grow - core * R
+                                    tgt = T.cast(first_idx_ub[row], "int32")
+                                    if tgt < 0:
+                                        first_idx_ub[row] = plain_base + np_
+                                        plain_tok[np_] = T.cast(tok_list[i], "int32")
+                                        plain_row[np_] = grow
+                                        fold_tok[np_] = -1
+                                        np_ += 1
                                     else:
-                                        atom_tok[na_] = T.cast(tok_list[i], "int32")
-                                        atom_row[na_] = grow
-                                        na_ += 1
-                            for i in T.Pipelined(np_, num_stages=num_stages):
-                                T.copy(GradOut[plain_tok[i], :], src_ub)
-                                with T.SimtVF(threads=vf_threads):
-                                    for j in T.Parallel(H):
-                                        acc_ub[j] = T.cast(src_ub[j], acc_dtype)
-                                if fold_tok[i] >= 0:
-                                    T.copy(GradOut[fold_tok[i], :], src2_ub)
+                                        # One repeat folds into its row's single
+                                        # plain store. A repeat of a row stored by
+                                        # an earlier drain (tgt < plain_base) or a
+                                        # second repeat of this one (fold_tok
+                                        # already taken) needs the atomic add.
+                                        slot = T.max(tgt - plain_base, 0)
+                                        free = fold_tok[slot] < 0
+                                        if (tgt >= plain_base) and free:
+                                            fold_tok[slot] = T.cast(tok_list[i], "int32")
+                                        else:
+                                            atom_tok[na_] = T.cast(tok_list[i], "int32")
+                                            atom_row[na_] = grow
+                                            na_ += 1
+                                for i in T.Pipelined(np_, num_stages=num_stages):
+                                    T.copy(GradOut[plain_tok[i], :], src_ub)
                                     with T.SimtVF(threads=vf_threads):
                                         for j in T.Parallel(H):
-                                            acc_ub[j] = acc_ub[j] + T.cast(src2_ub[j], acc_dtype)
-                                T.copy(acc_ub, GradWeight[plain_row[i], :])
-                            T.set_atomic("add", acc_dtype)
-                            for i in T.Pipelined(na_, num_stages=num_stages):
-                                T.copy(GradOut[atom_tok[i], :], src_ub)
-                                with T.SimtVF(threads=vf_threads):
-                                    for j in T.Parallel(H):
-                                        acc_ub[j] = T.cast(src_ub[j], acc_dtype)
-                                T.copy(acc_ub, GradWeight[atom_row[i], :])
-                            T.set_atomic_none()
-                            plain_base += np_
+                                            acc_ub[j] = T.cast(src_ub[j], acc_dtype)
+                                    if fold_tok[i] >= 0:
+                                        T.copy(GradOut[fold_tok[i], :], src2_ub)
+                                        with T.SimtVF(threads=vf_threads):
+                                            for j in T.Parallel(H):
+                                                acc_ub[j] = acc_ub[j] + T.cast(src2_ub[j], acc_dtype)
+                                    T.copy(acc_ub, GradWeight[plain_row[i], :])
+                                T.set_atomic("add", acc_dtype)
+                                for i in T.Pipelined(na_, num_stages=num_stages):
+                                    T.copy(GradOut[atom_tok[i], :], src_ub)
+                                    with T.SimtVF(threads=vf_threads):
+                                        for j in T.Parallel(H):
+                                            acc_ub[j] = T.cast(src_ub[j], acc_dtype)
+                                    T.copy(acc_ub, GradWeight[atom_row[i], :])
+                                T.set_atomic_none()
+                                plain_base += np_
                             with T.SimdVF():
                                 full_r = S.pset(32, 'PAT_ALL')
                                 S.vsts(cnt_ub[0], S.vdup(0, T.int32, full_r), full_r)
@@ -471,7 +474,6 @@ def embedding_grad_reduce_kernel(
 
                 # ---- token partition: scan only this core's slice, all-atomic ----
                 if row_mode == 0:
-                    pos = T.alloc_var("int32", init=0)
                     chunk = T.ceildiv(n, n_aiv)
                     tbase = core * chunk
                     for b in T.serial(T.ceildiv(chunk, SCAN_BLK)):
@@ -482,13 +484,38 @@ def embedding_grad_reduce_kernel(
                                     id_blk[j] = T.cast(id_src[j], "int32")
                         else:
                             T.copy(Ids[tbase + b * SCAN_BLK : tbase + b * SCAN_BLK + SCAN_BLK], id_blk[0:SCAN_BLK])
-                        for j in T.serial(T.min(SCAN_BLK, chunk - b * SCAN_BLK)):
-                            t = tbase + b * SCAN_BLK + j
-                            idv = id_blk[j]
-                            if (t < n) and (vocab_start <= idv) and (idv < vocab_end) and (idv != padding_idx):
-                                tok_list[pos] = T.cast(t, "uint32")
-                                row_list[pos] = T.cast(idv - vocab_start, "uint32")
-                                pos += 1
+                        T.ascend_pipe_barrier("PIPE_MTE2")
+                        # Same SIMD compaction as the row partition, but the
+                        # filter is the shard (plus this core's slice, since a
+                        # lane past it can still be a valid token index) and the
+                        # running count lives in cnt_ub, unused on this path.
+                        with T.SimdVF():
+                            full = S.pset(32, 'PAT_ALL')
+                            zero = S.vdup(0, T.int32, full)
+                            one = S.vdup(1, T.int32, full)
+                            lane_last = S.vdup(LANES - 1, T.int32, full)
+                            pad_v = S.vdup(padding_idx, T.int32, full)
+                            start_v = S.vdup(vocab_start, T.int32, full)
+                            base = S.alloc_var(T.int32)
+                            base = S.vld(cnt_ub[0])
+                            for c in range(SCAN_BLK // LANES):
+                                v = S.vld(id_blk[c * LANES])
+                                tok = S.vci(T.int32(tbase + b * SCAN_BLK + c * LANES), "int32")
+                                m = S.pand(S.vcmps(v, vocab_start, full, 'ge'), S.vcmps(v, vocab_end, full, 'lt'), full)
+                                m = S.pand(m, S.vcmp(v, pad_v, full, 'ne'), full)
+                                m = S.pand(m, S.vcmps(tok, tbase + chunk, full, 'lt'), full)
+                                m = S.pand(m, S.vcmps(tok, n, full, 'lt'), full)
+                                x = S.vsel(one, zero, m)
+                                pc = S.vusqz(m, "int32")
+                                p = S.vsel(S.vadd(pc, base, full), zero, m)
+                                S.vscatter(T.reinterpret(tok, "uint32x64"), tok_list[0],
+                                           T.reinterpret(p, "uint32x64"), m)
+                                S.vscatter(T.reinterpret(S.vsub(v, start_v, full), "uint32x64"),
+                                           row_list[0], T.reinterpret(p, "uint32x64"), m)
+                                base = S.vadd(base, S.vselr(S.vadd(pc, x, full), lane_last), full)
+                            S.vsts(cnt_ub[0], base, full)
+                        T.ascend_pipe_barrier("PIPE_V")
+                    pos = T.min(cnt_ub[0], list_cap)
                     T.set_atomic("add", acc_dtype)
                     for i in T.Pipelined(pos, num_stages=num_stages):
                         tok = T.cast(tok_list[i], "int32")
@@ -566,7 +593,6 @@ def embedding_grad_reduce_kernel(
                     full = S.pset(32, 'PAT_ALL')
                     zero = S.vdup(0, T.int32, full)
                     one = S.vdup(1, T.int32, full)
-                    idx = S.vci(T.int32(0), "int32")
                     lane_last = S.vdup(LANES - 1, T.int32, full)
                     base = S.alloc_var(T.int32)
                     base = zero
@@ -581,11 +607,8 @@ def embedding_grad_reduce_kernel(
                         m = S.pand(m, S.vcmp(v, S.vdup(padding_idx, T.int32, full), full, 'ne'), full)
                         m = S.pand(m, S.vcmps(tok, n, full, 'lt'), full)
                         x = S.vsel(one, zero, m)
-                        for s in (1, 2, 4, 8, 16, 32):
-                            sidx = S.vmaxs(S.vadd(idx, S.vdup(-s, T.int32, full), full), 0, full)
-                            sh = S.vsel(S.vselr(x, sidx), zero, S.vcmps(idx, s, full, 'ge'))
-                            x = S.vadd(x, sh, full)
-                        base = S.vadd(base, S.vselr(x, lane_last), full)
+                        pc = S.vusqz(m, "int32")
+                        base = S.vadd(base, S.vselr(S.vadd(pc, x, full), lane_last), full)
                     S.vsts(smp_ub[0], base, full)
                 T.ascend_pipe_barrier("PIPE_V")
                 high = T.if_then_else(4 * smp_ub[0] >= T.min(SCAN_BLK, n), 1, 0)
@@ -611,8 +634,6 @@ def embedding_grad_reduce_kernel(
                             full = S.pset(32, 'PAT_ALL')
                             zero = S.vdup(0, T.int32, full)
                             one = S.vdup(1, T.int32, full)
-                            neg_one = S.vdup(-1, T.int32, full)
-                            idx = S.vci(T.int32(0), "int32")
                             lane_last = S.vdup(LANES - 1, T.int32, full)
                             base = S.alloc_var(T.int32)
                             base = S.vld(cnt_ub[0])
@@ -623,73 +644,73 @@ def embedding_grad_reduce_kernel(
                                 m = S.pand(m, S.vcmp(v, S.vdup(padding_idx, T.int32, full), full, 'ne'), full)
                                 m = S.pand(m, S.vcmps(tok, n, full, 'lt'), full)
                                 x = S.vsel(one, zero, m)
-                                for s in (1, 2, 4, 8, 16, 32):
-                                    sidx = S.vmaxs(S.vadd(idx, S.vdup(-s, T.int32, full), full), 0, full)
-                                    sh = S.vsel(S.vselr(x, sidx), zero, S.vcmps(idx, s, full, 'ge'))
-                                    x = S.vadd(x, sh, full)
-                                p = S.vadd(S.vadd(x, neg_one, full), base, full)
+                                pc = S.vusqz(m, "int32")
+                                p = S.vadd(pc, base, full)
                                 p = S.vsel(p, zero, m)
                                 S.vscatter(T.reinterpret(tok, "uint32x64"), tok_list[0],
                                            T.reinterpret(p, "uint32x64"), m)
                                 S.vscatter(T.reinterpret(S.vadd(v, S.vdup(-vocab_start, T.int32, full), full),
                                                          "uint32x64"), row_list[0],
                                            T.reinterpret(p, "uint32x64"), m)
-                                base = S.vadd(base, S.vselr(x, lane_last), full)
+                                base = S.vadd(base, S.vselr(S.vadd(pc, x, full), lane_last), full)
                             S.vsts(cnt_ub[0], base, full)
                         T.ascend_pipe_barrier("PIPE_V")
 
                         need = T.if_then_else(DRAIN_CAP <= cnt_ub[0], 1,
                                               T.if_then_else(blk == nblk, 1, 0))
                         if need != 0:
-                            np_ = T.alloc_var("int32", init=0)
-                            na_ = T.alloc_var("int32", init=0)
                             cnt = T.min(cnt_ub[0], list_cap)
-                            for i in T.serial(cnt):
-                                grow = T.cast(row_list[i], "int32")
-                                row = grow - core * R
-                                tgt = T.cast(first_idx_ub[row], "int32")
-                                if tgt < 0:
-                                    first_idx_ub[row] = plain_base + np_
-                                    plain_tok[np_] = T.cast(tok_list[i], "int32")
-                                    plain_row[np_] = grow
-                                    fold_tok[np_] = -1
-                                    np_ += 1
-                                else:
-                                    # One repeat folds into its row's single plain
-                                    # store. A repeat of a row stored by an earlier
-                                    # drain (tgt < plain_base) or a second repeat of
-                                    # this one (fold_tok already taken) needs the
-                                    # atomic add.
-                                    slot = T.max(tgt - plain_base, 0)
-                                    free = fold_tok[slot] < 0
-                                    if (tgt >= plain_base) and free:
-                                        fold_tok[slot] = T.cast(tok_list[i], "int32")
+                            for sl in T.serial(T.ceildiv(list_cap, DRAIN_CAP)):
+                                np_ = T.alloc_var("int32", init=0)
+                                na_ = T.alloc_var("int32", init=0)
+                                beg = sl * DRAIN_CAP
+                                end = T.min(beg + DRAIN_CAP, cnt)
+                                for i in T.serial(beg, end):
+                                    grow = T.cast(row_list[i], "int32")
+                                    row = grow - core * R
+                                    tgt = T.cast(first_idx_ub[row], "int32")
+                                    if tgt < 0:
+                                        first_idx_ub[row] = plain_base + np_
+                                        plain_tok[np_] = T.cast(tok_list[i], "int32")
+                                        plain_row[np_] = grow
+                                        fold_tok[np_] = -1
+                                        np_ += 1
                                     else:
-                                        atom_tok[na_] = T.cast(tok_list[i], "int32")
-                                        atom_row[na_] = grow
-                                        na_ += 1
-                            for i in T.Pipelined(np_, num_stages=num_stages):
-                                scale = Scales[plain_tok[i]]
-                                T.copy(GradOut[plain_tok[i], :], src_ub)
-                                with T.SimtVF(threads=vf_threads):
-                                    for j in T.Parallel(H):
-                                        acc_ub[j] = T.cast(src_ub[j], acc_dtype) * scale
-                                if fold_tok[i] >= 0:
-                                    T.copy(GradOut[fold_tok[i], :], src2_ub)
+                                        # One repeat folds into its row's single
+                                        # plain store. A repeat of a row stored by
+                                        # an earlier drain (tgt < plain_base) or a
+                                        # second repeat of this one (fold_tok
+                                        # already taken) needs the atomic add.
+                                        slot = T.max(tgt - plain_base, 0)
+                                        free = fold_tok[slot] < 0
+                                        if (tgt >= plain_base) and free:
+                                            fold_tok[slot] = T.cast(tok_list[i], "int32")
+                                        else:
+                                            atom_tok[na_] = T.cast(tok_list[i], "int32")
+                                            atom_row[na_] = grow
+                                            na_ += 1
+                                for i in T.Pipelined(np_, num_stages=num_stages):
+                                    scale = Scales[plain_tok[i]]
+                                    T.copy(GradOut[plain_tok[i], :], src_ub)
                                     with T.SimtVF(threads=vf_threads):
                                         for j in T.Parallel(H):
-                                            acc_ub[j] = acc_ub[j] + T.cast(src2_ub[j], acc_dtype) * scale
-                                T.copy(acc_ub, GradWeight[plain_row[i], :])
-                            T.set_atomic("add", acc_dtype)
-                            for i in T.Pipelined(na_, num_stages=num_stages):
-                                scale = Scales[atom_tok[i]]
-                                T.copy(GradOut[atom_tok[i], :], src_ub)
-                                with T.SimtVF(threads=vf_threads):
-                                    for j in T.Parallel(H):
-                                        acc_ub[j] = T.cast(src_ub[j], acc_dtype) * scale
-                                T.copy(acc_ub, GradWeight[atom_row[i], :])
-                            T.set_atomic_none()
-                            plain_base += np_
+                                            acc_ub[j] = T.cast(src_ub[j], acc_dtype) * scale
+                                    if fold_tok[i] >= 0:
+                                        T.copy(GradOut[fold_tok[i], :], src2_ub)
+                                        with T.SimtVF(threads=vf_threads):
+                                            for j in T.Parallel(H):
+                                                acc_ub[j] = acc_ub[j] + T.cast(src2_ub[j], acc_dtype) * scale
+                                    T.copy(acc_ub, GradWeight[plain_row[i], :])
+                                T.set_atomic("add", acc_dtype)
+                                for i in T.Pipelined(na_, num_stages=num_stages):
+                                    scale = Scales[atom_tok[i]]
+                                    T.copy(GradOut[atom_tok[i], :], src_ub)
+                                    with T.SimtVF(threads=vf_threads):
+                                        for j in T.Parallel(H):
+                                            acc_ub[j] = T.cast(src_ub[j], acc_dtype) * scale
+                                    T.copy(acc_ub, GradWeight[atom_row[i], :])
+                                T.set_atomic_none()
+                                plain_base += np_
                             with T.SimdVF():
                                 full_r = S.pset(32, 'PAT_ALL')
                                 S.vsts(cnt_ub[0], S.vdup(0, T.int32, full_r), full_r)
@@ -697,7 +718,6 @@ def embedding_grad_reduce_kernel(
 
                 # ---- token partition: scan only this core's slice, all-atomic ----
                 if row_mode == 0:
-                    pos = T.alloc_var("int32", init=0)
                     chunk = T.ceildiv(n, n_aiv)
                     tbase = core * chunk
                     for b in T.serial(T.ceildiv(chunk, SCAN_BLK)):
@@ -708,13 +728,34 @@ def embedding_grad_reduce_kernel(
                                     id_blk[j] = T.cast(id_src[j], "int32")
                         else:
                             T.copy(Ids[tbase + b * SCAN_BLK : tbase + b * SCAN_BLK + SCAN_BLK], id_blk[0:SCAN_BLK])
-                        for j in T.serial(T.min(SCAN_BLK, chunk - b * SCAN_BLK)):
-                            t = tbase + b * SCAN_BLK + j
-                            idv = id_blk[j]
-                            if (t < n) and (vocab_start <= idv) and (idv < vocab_end) and (idv != padding_idx):
-                                tok_list[pos] = T.cast(t, "uint32")
-                                row_list[pos] = T.cast(idv - vocab_start, "uint32")
-                                pos += 1
+                        T.ascend_pipe_barrier("PIPE_MTE2")
+                        with T.SimdVF():
+                            full = S.pset(32, 'PAT_ALL')
+                            zero = S.vdup(0, T.int32, full)
+                            one = S.vdup(1, T.int32, full)
+                            lane_last = S.vdup(LANES - 1, T.int32, full)
+                            pad_v = S.vdup(padding_idx, T.int32, full)
+                            start_v = S.vdup(vocab_start, T.int32, full)
+                            base = S.alloc_var(T.int32)
+                            base = S.vld(cnt_ub[0])
+                            for c in range(SCAN_BLK // LANES):
+                                v = S.vld(id_blk[c * LANES])
+                                tok = S.vci(T.int32(tbase + b * SCAN_BLK + c * LANES), "int32")
+                                m = S.pand(S.vcmps(v, vocab_start, full, 'ge'), S.vcmps(v, vocab_end, full, 'lt'), full)
+                                m = S.pand(m, S.vcmp(v, pad_v, full, 'ne'), full)
+                                m = S.pand(m, S.vcmps(tok, tbase + chunk, full, 'lt'), full)
+                                m = S.pand(m, S.vcmps(tok, n, full, 'lt'), full)
+                                x = S.vsel(one, zero, m)
+                                pc = S.vusqz(m, "int32")
+                                p = S.vsel(S.vadd(pc, base, full), zero, m)
+                                S.vscatter(T.reinterpret(tok, "uint32x64"), tok_list[0],
+                                           T.reinterpret(p, "uint32x64"), m)
+                                S.vscatter(T.reinterpret(S.vsub(v, start_v, full), "uint32x64"),
+                                           row_list[0], T.reinterpret(p, "uint32x64"), m)
+                                base = S.vadd(base, S.vselr(S.vadd(pc, x, full), lane_last), full)
+                            S.vsts(cnt_ub[0], base, full)
+                        T.ascend_pipe_barrier("PIPE_V")
+                    pos = T.min(cnt_ub[0], list_cap)
                     T.set_atomic("add", acc_dtype)
                     for i in T.Pipelined(pos, num_stages=num_stages):
                         tok = T.cast(tok_list[i], "int32")

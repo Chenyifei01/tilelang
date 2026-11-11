@@ -15,6 +15,7 @@ import tilelang.testing
 
 from example_embedding_grad_reduce import (
     UB_PLAN,
+    _inv_counts,
     _pipeline_config,
     aiv_count,
     embedding_grad_reduce,
@@ -591,3 +592,26 @@ def test_c31_any_block_count_is_correct(n_aiv):
     out = torch.zeros(vocab, H, dtype=torch.float32, device="npu")
     kernel(ids, go, out, start, end, -1)
     _assert_rows(out, expect, tol=1e-6)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("n_aiv,scale", [(1, False), (1, True), (4, False), (4, True)])
+def test_c32_drain_backlog_exceeds_drain_cap(n_aiv, scale):
+    """A drain can hold more hits than DRAIN_CAP, so it is processed in slices.
+
+    Few blocks means a wide row range, so one drain fills from one id chunk with
+    mostly distinct rows: the plain list alone would overflow ``DRAIN_CAP``
+    entries. The rows also repeat heavily, which exercises the atom-list side of
+    the same bound. Both primary and freq-scaled builds run it, because the two
+    drain bodies are separate copies.
+    """
+    vocab, H = 4096, 256
+    ids = _rand_ids(8192, vocab, seed=69)
+    go = _rand_grad(8192, H, seed=70)
+    out = torch.zeros(vocab, H, dtype=torch.float32, device="npu")
+    kernel = embedding_grad_reduce_kernel(vocab, H, "bfloat16", "float32", scale, "int32", n_aiv)
+    if scale:
+        kernel(ids, _inv_counts(ids, 0, vocab, -1, vocab), go, out, 0, vocab, -1)
+    else:
+        kernel(ids, go, out, 0, vocab, -1)
+    _assert_rows(out, _expect(go, ids, vocab, scale=scale), tol=1e-5)

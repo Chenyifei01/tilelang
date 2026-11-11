@@ -75,10 +75,10 @@ inside the UB plan, and degrades those (and the id chunk) on wide fp32 rows.
 The reported bandwidth counts real traffic: one grad row read per token, a second
 read per folded repeat, one fp32 row store per hit row, and an atomic
 read-modify-write only for a third hit of the same row. On Ascend 950DT
-(`n=32768`, `H=7168`, `vocab=129280`) that is 1.35 GB in 563 us, i.e. 2.40 TB/s
-against a 2.67 TB/s streaming ceiling. The steady state runs read-bound (MTE2 97%
-busy); the remaining ~18% is the serialized id scan and classification that runs
-before the first row store.
+(`n=32768`, `H=7168`, `vocab=129280`) that is 1.37 GB in 518 us, i.e. 2.65 TB/s
+against a 2.70 TB/s bf16-to-fp32 streaming copy of the same volume. The steady
+state runs read-bound (MTE2 92% busy); the remaining ~13% is the serialized id
+scan and classification that runs before the first row store.
 
 Each top-level `example_<name>.py` has one `test_<name>.py`. Correctness tests use
 smaller inputs than performance runs. Feature-level and compiler regressions
