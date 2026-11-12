@@ -81,10 +81,10 @@ UB_PLAN = 208 * 1024
 # per-id cost of the scan itself is now a single prefix-count instruction, so
 # fewer, wider round trips are what is left to win. The chunk cannot grow
 # freely: one chunk can add up to ID_CHUNK hits before the drain runs, so
-# tok_list/row_list/fold_tok all scale with it, and a wide fp32 row pipeline
+# tok_list/row_list all scale with it, and a wide fp32 row pipeline
 # needs that UB for its own buffers -- _id_chunk walks this list down until the
 # compaction lists still leave room for the minimum row pipeline.
-ID_CHUNK = {"int32": (1536, 1024, 512), "int64": (1024, 512)}
+ID_CHUNK = {"int32": (2048, 1536, 1024, 512), "int64": (1024, 512)}
 # ids compacted per SIMD scan block; also the granularity the token-partition
 # path streams at (it scans this core's own slice, so a small block is right).
 SCAN_BLK = 1024
@@ -193,8 +193,8 @@ def _list_bytes(id_dtype, words, id_chunk=None):
 
     Everything except the row pipeline: the streamed ids chunk (int64 gets an
     extra staging buffer), the ``(token, row)`` compaction pair, the four
-    plain/atom lists, the running-count vector, the row -> plain-index table and
-    the per-plain-row fold token.
+    plain/atom lists, the running-count vector, and the two row-indexed tables
+    (a row's absolute plain index and its folded repeat token).
     """
     if id_chunk is None:
         id_chunk = ID_CHUNK[id_dtype][0]
@@ -206,8 +206,9 @@ def _list_bytes(id_dtype, words, id_chunk=None):
     b += 2 * list_cap * 4                              # tok_list, row_list
     b += 4 * DRAIN_CAP * 4                             # plain/atom tok/row
     b += 2 * LANES * 4                                 # cnt_ub, sample count
+    idx_cap = ((words * 32 + LANES - 1) // LANES) * LANES
     b += words * 32 * 4                                # row -> absolute plain index
-    b += list_cap * 4                                  # per-plain-row fold token
+    b += idx_cap * 4                                   # per-row fold token
     return b
 
 
@@ -296,7 +297,7 @@ def embedding_grad_reduce_kernel(
                 tok_list = T.alloc_shared((list_cap,), "uint32")
                 row_list = T.alloc_shared((list_cap,), "uint32")
                 first_idx_ub = T.alloc_shared((idx_cap,), "int32")
-                fold_tok = T.alloc_shared((list_cap,), "int32")
+                fold_row = T.alloc_shared((idx_cap,), "int32")
                 cnt_ub = T.alloc_shared((LANES,), "int32")
                 smp_ub = T.alloc_shared((LANES,), "int32")
                 plain_tok = T.alloc_shared((DRAIN_CAP,), "int32")
@@ -326,6 +327,7 @@ def embedding_grad_reduce_kernel(
                     neg0 = S.vdup(-1, T.int32, full0)
                     for c in range(idx_cap // LANES):
                         S.vsts(first_idx_ub[c * LANES], neg0, full0)
+                        S.vsts(fold_row[c * LANES], neg0, full0)
                 T.ascend_pipe_barrier("PIPE_V")
 
                 # Which strategy? Sample the first block for the *shard* hit ratio.
@@ -423,37 +425,45 @@ def embedding_grad_reduce_kernel(
                                 na_ = T.alloc_var("int32", init=0)
                                 beg = sl * DRAIN_CAP
                                 end = T.min(beg + DRAIN_CAP, cnt)
+                                # Classify one entry: its row's first hit becomes
+                                # a plain store (`is_new`), one further hit of a
+                                # row stored by this drain is folded into that
+                                # store (`is_fold`), and everything else -- a
+                                # third hit, or a repeat of a row an earlier drain
+                                # already stored (`tgt < plain_base`) -- is an
+                                # atomic add. The body is branch-free: both
+                                # row-indexed lookups issue together, every
+                                # candidate slot is written and only the counters
+                                # move conditionally, so the scalar pipe never
+                                # waits on a control dependency. A wasted store
+                                # lands on the next free slot and is overwritten.
                                 for i in T.serial(beg, end):
                                     grow = T.cast(row_list[i], "int32")
+                                    tok_i = T.cast(tok_list[i], "int32")
                                     row = grow - core * R
                                     tgt = T.cast(first_idx_ub[row], "int32")
-                                    if tgt < 0:
-                                        first_idx_ub[row] = plain_base + np_
-                                        plain_tok[np_] = T.cast(tok_list[i], "int32")
-                                        plain_row[np_] = grow
-                                        fold_tok[np_] = -1
-                                        np_ += 1
-                                    else:
-                                        # One repeat folds into its row's single
-                                        # plain store. A repeat of a row stored by
-                                        # an earlier drain (tgt < plain_base) or a
-                                        # second repeat of this one (fold_tok
-                                        # already taken) needs the atomic add.
-                                        slot = T.max(tgt - plain_base, 0)
-                                        free = fold_tok[slot] < 0
-                                        if (tgt >= plain_base) and free:
-                                            fold_tok[slot] = T.cast(tok_list[i], "int32")
-                                        else:
-                                            atom_tok[na_] = T.cast(tok_list[i], "int32")
-                                            atom_row[na_] = grow
-                                            na_ += 1
+                                    fv = T.cast(fold_row[row], "int32")
+                                    is_new = T.if_then_else(tgt < 0, 1, 0)
+                                    is_fold = T.if_then_else(tgt >= plain_base,
+                                                             T.if_then_else(fv < 0, 1, 0), 0)
+                                    plain_tok[np_] = tok_i
+                                    plain_row[np_] = grow
+                                    atom_tok[na_] = tok_i
+                                    atom_row[na_] = grow
+                                    fold_row[row] = T.if_then_else(
+                                        is_fold != 0, tok_i,
+                                        T.if_then_else(is_new != 0, -1, fv))
+                                    first_idx_ub[row] = T.if_then_else(
+                                        is_new != 0, plain_base + np_, tgt)
+                                    np_ += is_new
+                                    na_ += T.if_then_else(is_new + is_fold == 0, 1, 0)
                                 for i in T.Pipelined(np_, num_stages=num_stages):
                                     T.copy(GradOut[plain_tok[i], :], src_ub)
                                     with T.SimtVF(threads=vf_threads):
                                         for j in T.Parallel(H):
                                             acc_ub[j] = T.cast(src_ub[j], acc_dtype)
-                                    if fold_tok[i] >= 0:
-                                        T.copy(GradOut[fold_tok[i], :], src2_ub)
+                                    if fold_row[plain_row[i] - core * R] >= 0:
+                                        T.copy(GradOut[fold_row[plain_row[i] - core * R], :], src2_ub)
                                         with T.SimtVF(threads=vf_threads):
                                             for j in T.Parallel(H):
                                                 acc_ub[j] = acc_ub[j] + T.cast(src2_ub[j], acc_dtype)
@@ -545,7 +555,7 @@ def embedding_grad_reduce_kernel(
                 tok_list = T.alloc_shared((list_cap,), "uint32")
                 row_list = T.alloc_shared((list_cap,), "uint32")
                 first_idx_ub = T.alloc_shared((idx_cap,), "int32")
-                fold_tok = T.alloc_shared((list_cap,), "int32")
+                fold_row = T.alloc_shared((idx_cap,), "int32")
                 cnt_ub = T.alloc_shared((LANES,), "int32")
                 smp_ub = T.alloc_shared((LANES,), "int32")
                 plain_tok = T.alloc_shared((DRAIN_CAP,), "int32")
@@ -575,6 +585,7 @@ def embedding_grad_reduce_kernel(
                     neg0 = S.vdup(-1, T.int32, full0)
                     for c in range(idx_cap // LANES):
                         S.vsts(first_idx_ub[c * LANES], neg0, full0)
+                        S.vsts(fold_row[c * LANES], neg0, full0)
                 T.ascend_pipe_barrier("PIPE_V")
 
                 # Which strategy? Sample the first block for the *shard* hit ratio.
@@ -665,38 +676,46 @@ def embedding_grad_reduce_kernel(
                                 na_ = T.alloc_var("int32", init=0)
                                 beg = sl * DRAIN_CAP
                                 end = T.min(beg + DRAIN_CAP, cnt)
+                                # Classify one entry: its row's first hit becomes
+                                # a plain store (`is_new`), one further hit of a
+                                # row stored by this drain is folded into that
+                                # store (`is_fold`), and everything else -- a
+                                # third hit, or a repeat of a row an earlier drain
+                                # already stored (`tgt < plain_base`) -- is an
+                                # atomic add. The body is branch-free: both
+                                # row-indexed lookups issue together, every
+                                # candidate slot is written and only the counters
+                                # move conditionally, so the scalar pipe never
+                                # waits on a control dependency. A wasted store
+                                # lands on the next free slot and is overwritten.
                                 for i in T.serial(beg, end):
                                     grow = T.cast(row_list[i], "int32")
+                                    tok_i = T.cast(tok_list[i], "int32")
                                     row = grow - core * R
                                     tgt = T.cast(first_idx_ub[row], "int32")
-                                    if tgt < 0:
-                                        first_idx_ub[row] = plain_base + np_
-                                        plain_tok[np_] = T.cast(tok_list[i], "int32")
-                                        plain_row[np_] = grow
-                                        fold_tok[np_] = -1
-                                        np_ += 1
-                                    else:
-                                        # One repeat folds into its row's single
-                                        # plain store. A repeat of a row stored by
-                                        # an earlier drain (tgt < plain_base) or a
-                                        # second repeat of this one (fold_tok
-                                        # already taken) needs the atomic add.
-                                        slot = T.max(tgt - plain_base, 0)
-                                        free = fold_tok[slot] < 0
-                                        if (tgt >= plain_base) and free:
-                                            fold_tok[slot] = T.cast(tok_list[i], "int32")
-                                        else:
-                                            atom_tok[na_] = T.cast(tok_list[i], "int32")
-                                            atom_row[na_] = grow
-                                            na_ += 1
+                                    fv = T.cast(fold_row[row], "int32")
+                                    is_new = T.if_then_else(tgt < 0, 1, 0)
+                                    is_fold = T.if_then_else(tgt >= plain_base,
+                                                             T.if_then_else(fv < 0, 1, 0), 0)
+                                    plain_tok[np_] = tok_i
+                                    plain_row[np_] = grow
+                                    atom_tok[na_] = tok_i
+                                    atom_row[na_] = grow
+                                    fold_row[row] = T.if_then_else(
+                                        is_fold != 0, tok_i,
+                                        T.if_then_else(is_new != 0, -1, fv))
+                                    first_idx_ub[row] = T.if_then_else(
+                                        is_new != 0, plain_base + np_, tgt)
+                                    np_ += is_new
+                                    na_ += T.if_then_else(is_new + is_fold == 0, 1, 0)
                                 for i in T.Pipelined(np_, num_stages=num_stages):
                                     scale = Scales[plain_tok[i]]
                                     T.copy(GradOut[plain_tok[i], :], src_ub)
                                     with T.SimtVF(threads=vf_threads):
                                         for j in T.Parallel(H):
                                             acc_ub[j] = T.cast(src_ub[j], acc_dtype) * scale
-                                    if fold_tok[i] >= 0:
-                                        T.copy(GradOut[fold_tok[i], :], src2_ub)
+                                    if fold_row[plain_row[i] - core * R] >= 0:
+                                        T.copy(GradOut[fold_row[plain_row[i] - core * R], :], src2_ub)
                                         with T.SimtVF(threads=vf_threads):
                                             for j in T.Parallel(H):
                                                 acc_ub[j] = acc_ub[j] + T.cast(src2_ub[j], acc_dtype) * scale
