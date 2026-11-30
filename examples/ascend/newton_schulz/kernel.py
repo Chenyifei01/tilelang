@@ -166,12 +166,16 @@ def ns_normalize(m, n, dtype="bfloat16", eps=1e-7, threads=512, cb=None):
     return main
 
 
-def ns_iterate(m, n, steps=5, dtype="bfloat16", threads=512, cn=None):
+def ns_iterate(m, n, steps=5, dtype="bfloat16", threads=512, cn=None, emit_output=True):
     """In-place Newton-Schulz over the FP32 workspace WS, then cast to Y.
 
     ``COEF`` is a ``(steps, 8)`` FP32 GM tensor holding one ``(a, b, c)`` triple
     per row (rows padded to 32 bytes). The iteration is a serial loop so the
     auto-scheduler allocates a single reusable cross-core flag set.
+
+    ``emit_output=False`` drops the trailing cast pass, for callers that keep
+    consuming the FP32 workspace (``MuonUpdate``). The ``Y`` argument stays in
+    the signature but is never touched, so it can alias ``WS``.
     """
     _check_shape(m, n, None)
     if cn is None:
@@ -181,10 +185,14 @@ def ns_iterate(m, n, steps=5, dtype="bfloat16", threads=512, cn=None):
     assert steps >= 1, "ns_iterate is only emitted for steps >= 1"
     mh = m // 2
     n_chunks = n // cn
+    # When the cast pass is dropped, Y degrades to a 1-element dummy so callers
+    # do not have to allocate an m x n output buffer they would never read.
+    y_shape = (m, n) if emit_output else (1,)
+    y_dtype = dtype if emit_output else "float32"
 
     @T.prim_func
     def main(WS: T.Tensor((m, n), "float32"), COEF: T.Tensor((steps, 8), "float32"),
-             Y: T.Tensor((m, n), dtype)):
+             Y: T.Tensor(y_shape, y_dtype)):
         with T.Kernel(1):
             # Column chunks in both orientations: the Gram GEMM consumes
             # (m, cn) and the output GEMM needs the transposed (cn, m). Only
@@ -235,13 +243,14 @@ def ns_iterate(m, n, steps=5, dtype="bfloat16", threads=512, cn=None):
                     T.dual_copy(ub_y, WS[:, c0 : c0 + cn])
 
             # Final dtype conversion pass: Y = cast(WS).
-            for ch in T.serial(n_chunks):
-                c0 = ch * cn
-                T.dual_copy(WS[:, c0 : c0 + cn], ub_x)
-                with T.SimtVF(threads=threads):
-                    for i, j in T.Parallel(mh, cn):
-                        ub_out[i, j] = ub_x[i, j]
-                T.dual_copy(ub_out, Y[:, c0 : c0 + cn])
+            if emit_output:
+                for ch in T.serial(n_chunks):
+                    c0 = ch * cn
+                    T.dual_copy(WS[:, c0 : c0 + cn], ub_x)
+                    with T.SimtVF(threads=threads):
+                        for i, j in T.Parallel(mh, cn):
+                            ub_out[i, j] = ub_x[i, j]
+                    T.dual_copy(ub_out, Y[:, c0 : c0 + cn])
 
     return main
 
