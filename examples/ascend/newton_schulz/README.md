@@ -18,6 +18,9 @@ python3 bench_newton_schulz.py
 python3 bench_muon_update.py
 ```
 
+`OPTIMIZATION.md` has the measured bandwidth/TFLOPS/utilization analysis, the
+per-kernel dispatch floor, and the multi-block plan.
+
 ## NewtonSchulz
 
 `X0 = X/(||X||_F + eps)` (chunked two-pass normalization), then ``steps``
