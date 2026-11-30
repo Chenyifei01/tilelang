@@ -249,6 +249,32 @@ def ns_iterate(m, n, steps=5, dtype="bfloat16", threads=512, cn=None):
 _cache: dict = {}
 
 
+def build_kernels(m, n, dtype="bfloat16", steps=5, eps=1e-7, coefficients=None, device=None):
+    """Compile (or fetch from cache) the ``(normalize, iterate, coef)`` triple.
+
+    ``m`` is the min-first side: the caller must have applied the auto
+    transpose already. ``steps=0`` yields ``(norm_fn, None, None)``. ``coef`` is
+    the ``(steps, 8)`` FP32 schedule tensor the iterate kernel reads.
+    """
+    _check_shape(m, n, dtype)
+    schedule = tuple(resolve_schedule(coefficients, steps))
+    key = (m, n, dtype, steps, float(eps), schedule)
+    kernels = _cache.get(key)
+    if kernels is None:
+        norm_blk = ns_normalize(m, n, dtype=dtype, eps=eps)
+        norm_fn = tilelang.compile(norm_blk, target="ascend", out_idx=None)
+        if steps > 0:
+            it_blk = ns_iterate(m, n, steps, dtype=dtype)
+            it_fn = tilelang.compile(it_blk, target="ascend", out_idx=-1)
+            coef = torch.zeros((steps, 8), dtype=torch.float32, device=device)
+            coef[:, :3] = torch.tensor(schedule, dtype=torch.float32, device=device)
+        else:
+            it_fn = coef = None
+        kernels = (norm_fn, it_fn, coef)
+        _cache[key] = kernels
+    return kernels
+
+
 def newton_schulz(x, steps=5, eps=1e-7, coefficients=None, ws=None):
     """Newton-Schulz orthogonalization on NPU (2-D input).
 
@@ -276,25 +302,11 @@ def newton_schulz(x, steps=5, eps=1e-7, coefficients=None, ws=None):
     if transposed:
         x = x.t().contiguous()
         m, n = n, m
-    _check_shape(m, n, dtype)
-    schedule = tuple(resolve_schedule(coefficients, steps))
-    key = (m, n, dtype, steps, float(eps), schedule)
+    norm_fn, it_fn, coef = build_kernels(
+        m, n, dtype=dtype, steps=steps, eps=eps, coefficients=coefficients, device=x.device
+    )
     if ws is None:
         ws = torch.empty((m, n), dtype=torch.float32, device=x.device)
-    kernels = _cache.get(key)
-    if kernels is None:
-        norm_blk = ns_normalize(m, n, dtype=dtype, eps=eps)
-        norm_fn = tilelang.compile(norm_blk, target="ascend", out_idx=None)
-        if steps > 0:
-            it_blk = ns_iterate(m, n, steps, dtype=dtype)
-            it_fn = tilelang.compile(it_blk, target="ascend", out_idx=-1)
-            coef = torch.zeros((steps, 8), dtype=torch.float32, device=x.device)
-            coef[:, :3] = torch.tensor(schedule, dtype=torch.float32, device=x.device)
-        else:
-            it_fn = coef = None
-        kernels = (norm_fn, it_fn, coef)
-        _cache[key] = kernels
-    norm_fn, it_fn, coef = kernels
     norm_fn(x, ws)
     y = ws.to(x.dtype) if steps == 0 else it_fn(ws, coef)
     return y.t().contiguous() if transposed else y
