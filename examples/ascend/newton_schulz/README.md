@@ -19,7 +19,10 @@ python3 bench_muon_update.py
 ```
 
 `OPTIMIZATION.md` has the measured bandwidth/TFLOPS/utilization analysis, the
-per-kernel dispatch floor, and the multi-block plan.
+per-kernel dispatch floor, and the multi-block plan. `CANN_BASELINE.md` compares
+with CANN's own ops (no Muon/NS op exists; `aclnnPolar` is the complex polar
+form, SVD/QR are 70-80 ms) and with `torch.optim.Muon` on NPU (300-620 us eager,
+110 us in an NPU graph).
 
 ## NewtonSchulz
 
