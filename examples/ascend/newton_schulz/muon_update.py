@@ -31,21 +31,14 @@ import math
 import torch
 import tilelang
 import tilelang.ascend.language as T
-from kernel import _check_shape, _pick_chunk, ns_iterate, resolve_schedule
+from kernel import _check_shape, _elsize, _pick_chunk, _ub_chunk_cap, ns_iterate, resolve_schedule
 
 # The prep/apply kernels keep whole rows of the input inside the VF (plain,
 # non-dual copies) because the norm reduction has to see every row: with a
 # dual_copy row split each AI vector core would only sum its own half, which
 # shrinks ``||D||_F`` by sqrt(2). Plain copies stage identical data in both
-# cores, so both compute the full sum. The chunk length is bounded by the
-# resulting UB footprint instead.
-_UB_BUDGET = 200_000
-
-
-def _chunk_cap(m, dtype, per_element):
-    elsize = 4 if dtype == "float32" else 2
-    cap = (_UB_BUDGET // (m * per_element * elsize)) // 32 * 32
-    return max(32, min(128, cap))
+# cores, so both compute the full sum. The chunk length is therefore bounded
+# by the resulting UB footprint (``_ub_chunk_cap``).
 
 
 def muon_prep(m, n, dtype="bfloat16", momentum=0.95, nesterov=True, eps=1e-7, threads=512, cb=None):
@@ -57,7 +50,7 @@ def muon_prep(m, n, dtype="bfloat16", momentum=0.95, nesterov=True, eps=1e-7, th
     """
     if cb is None:
         # g_ub + m_ub (dtype), w_ub + df (fp32)
-        cb = _pick_chunk(n, cap=_chunk_cap(m, dtype, 2 + 4))
+        cb = _pick_chunk(n, cap=_ub_chunk_cap(m, 2 * _elsize(dtype) + 8))
     if n % cb:
         raise ValueError(f"n={n} must be a multiple of the prep chunk {cb}")
     n_chunks = n // cb
@@ -138,7 +131,7 @@ def muon_apply(m, n, dtype="bfloat16", weight_decay=0.1, scale=1.0, threads=512,
     """
     if cb is None:
         # v_ub (dtype), o_ub + of (fp32)
-        cb = _pick_chunk(n, cap=_chunk_cap(m, dtype, 1 + 4))
+        cb = _pick_chunk(n, cap=_ub_chunk_cap(m, _elsize(dtype) + 8))
     if n % cb:
         raise ValueError(f"n={n} must be a multiple of the apply chunk {cb}")
     n_chunks = n // cb

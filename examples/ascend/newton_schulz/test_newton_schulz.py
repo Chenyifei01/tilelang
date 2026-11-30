@@ -118,6 +118,11 @@ def test_newton_schulz_rejects_untiled_shapes():
 
 def test_pick_chunk():
     assert _pick_chunk(256) == 128
-    assert _pick_chunk(96) == 96
+    assert _pick_chunk(256, cap=256) == 256
+    assert _pick_chunk(96) == 32  # not a power of two
     assert _pick_chunk(160) == 32
+    assert _pick_chunk(224) == 32
     assert _pick_chunk(4096) == 128
+    assert _pick_chunk(4096, cap=256) == 256
+    with pytest.raises(ValueError):
+        _pick_chunk(100)

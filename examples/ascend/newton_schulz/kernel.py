@@ -91,10 +91,39 @@ def _check_shape(m, n, dtype):
         raise ValueError(f"n={n} must be a multiple of 32 (column-chunk alignment)")
 
 
+# UB is 248KB on this device (src/ascend/target_utils.h); the auto-scheduler
+# first subtracts buffers it cannot multi-buffer, then picks versions for the
+# rest, so keep the logical footprint comfortably below the limit. Measured
+# high-water marks at the largest chunk (128x4096, bf16): normalize 98KB,
+# prepare 130KB, iterate 161KB, apply 64KB.
+_UB_BUDGET = 200_000
+
+
+def _ub_chunk_cap(m, bytes_per_element):
+    """Largest column chunk (multiple of 32) whose staged rows fit the budget.
+
+    ``bytes_per_element`` is the summed size of every buffer that holds one
+    element of a row at the same time (dtype-sized staging plus FP32 scratch).
+    Multiples of 32 keep every GM slice at least 32B aligned - 64B for bf16
+    and 128B for fp32 rows, well past the NZ C0 requirement of 16 elements.
+    """
+    cap = (_UB_BUDGET // (m * bytes_per_element)) // 32 * 32
+    return max(32, min(256, cap))
+
+
+def _elsize(dtype):
+    return 4 if dtype == "float32" else 2
+
+
 def _pick_chunk(n, cap=128):
-    """Largest multiple of 32 that divides ``n`` and is <= ``cap``."""
-    for chunk in range(min(cap, n), 0, -32):
-        if chunk % 32 == 0 and n % chunk == 0:
+    """Largest power-of-two multiple of 32 that divides ``n`` and is <= ``cap``.
+
+    Non-power-of-two chunks (96, 160, 224, ...) can leave the vectorizer with a
+    layout whose index map is not bijective for some ``m`` (seen at 96x224 with
+    a 224-column chunk), so the automatic choice stays on 32/64/128/256.
+    """
+    for chunk in (256, 128, 64, 32):
+        if chunk <= cap and n % chunk == 0:
             return chunk
     raise ValueError(f"n={n} must be a multiple of 32")
 
@@ -109,7 +138,7 @@ def ns_normalize(m, n, dtype="bfloat16", eps=1e-7, threads=512, cb=None):
     other rescales.
     """
     if cb is None:
-        cb = _pick_chunk(n)
+        cb = _pick_chunk(n, cap=_ub_chunk_cap(m, _elsize(dtype) + 4))
     if n % cb:
         raise ValueError(f"n={n} must be a multiple of the normalize chunk {cb}")
     n_chunks = n // cb

@@ -70,6 +70,33 @@ tensor construction.
   column chunks over blocks needs either a redundant Gram per block or a
   cross-block reduction; that is the main follow-up.
 
+## UB budget and alignment
+
+On-chip capacities (`src/ascend/target_utils.h`): UB 248 KB per vector core,
+L1 512 KB, L0A/L0B 64 KB each, L0C 256 KB; UB allocations are 32B-granular.
+
+- Chunk lengths come from `_ub_chunk_cap(m, bytes_per_element)` with a 200 KB
+  logical budget, and are restricted to 32/64/128/256: a non-power-of-two
+  chunk (224 at `m=96`) produced a vector layout whose index map is not
+  bijective.
+- Alignment: every GM slice starts at a multiple of 32 columns, i.e. >=64 B
+  (bf16) / >=128 B (fp32) into the row, and a row chunk is a whole number of
+  32B units, which also satisfies the NZ `C0=16` requirement. The
+  `(steps, 8)` FP32 coefficient tensor keeps its rows 32 B, so the GM read is
+  a single 160 B DMA at `steps=5`.
+- `part` (`n_chunks`) and `inv_ub` (1 element) are UB-local, no DMA, so their
+  odd sizes only cost allocation granularity. If `part` ever moves to GM (a
+  cross-block reduction) it has to be padded to a multiple of 8 floats.
+- Measured UB high-water marks at 128x4096 bf16: normalize 196 KB (cb=256),
+  prepare 130 KB, iterate 161 KB, apply 64 KB - 26 % to 79 % of 248 KB. The
+  scheduler rejects anything larger at compile time (`prep` at cb=256 fails
+  with "capacity 221120 is insufficient for minimum buffer usage 262144"), so
+  overflow surfaces as a build error rather than a runtime fault.
+- Chunk sweep at 128x4096 bf16 (us): prepare 432/311/287 for cb 32/64/128
+  (256 does not compile); apply 179/107/88/194; normalize 233/145/113/102.
+  128 is the sweet spot except for the 16-bit normalization, which gains
+  ~10 % at 256 (that is why the cap is dtype-aware).
+
 ## Numerical notes
 
 - FP32 workspace, FP32 GEMM accumulation, FP32 coefficients.
